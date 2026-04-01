@@ -1,0 +1,237 @@
+#!/usr/bin/python
+import os
+import subprocess
+import sys
+import termios
+import tty
+
+
+def get_abs_executable_path(executable: str) -> str | None:
+    if os.path.isabs(executable) and os.path.isfile(executable) and os.access(executable, os.X_OK):
+        return executable
+
+    for d in os.environ.get('PATH', '').split(os.pathsep):
+        full_path = os.path.join(d, executable)
+        if os.path.isfile(full_path) and os.access(full_path, os.X_OK):
+            return full_path
+    return None
+
+
+def bufclr(l: int) -> None:
+    sys.stdout.write(f"\r{' ' * l}\r")
+
+
+def get_unix_key() -> int:
+    k = os.read(sys.stdin.fileno(), 3).decode()
+    match len(k):
+        case 3:
+            k = ord(k[-1])
+            return -k if k == 65 or k == 66 else k
+        case 1:
+            return ord(k)
+        case _:
+            return ord(k[-1])
+
+
+class History:
+    def __init__(self):
+        self.circular = True
+        self._index: int = 0
+        self.buffer: list[str] = []
+
+    def _get(self) -> str:
+        if self._index < len(self.buffer) and self._index >= 0:
+            return self.buffer[self._index]
+        else:
+            return ""
+
+    def next(self) -> str:
+        if self.circular and self._index == len(self.buffer):
+            self._index = 0
+        elif self._index < len(self.buffer):
+            self._index += 1
+        return self._get()
+
+    def prev(self) -> str:
+        if self.circular and self._index == 0:
+            self._index = len(self.buffer)
+        elif self._index > 0:
+            self._index -= 1
+        return self._get()
+
+    def push(self, string: str) -> None:
+        if string and (not self.buffer or self.buffer[-1] != string):
+            self.buffer.append(string)
+            self._index = len(self.buffer)
+
+
+def gethostname() -> str:
+    """Simple POSIX implementation of socket.gethostname()."""
+    with open("/etc/hostname") as f:
+        return f.readlines()[0].strip()
+
+
+def prompt_fmt(prompt: str) -> str:
+    """
+    Takes an unformatted prompt and returns a formatted prompt.
+    w: current working directory (basename).
+    W: current working directory (fullpath).
+    u: user.
+    h: hostname.
+    """
+    fmtprompt = ""
+    in_special_char = 0
+    for c in prompt:
+        if in_special_char:
+            match c:
+                case "w":
+                    fmtprompt += os.path.basename(os.getcwd())
+                case "W":
+                    fmtprompt += os.getcwd()
+                case "u":
+                    fmtprompt += os.getenv("USER")
+                case "h":
+                    fmtprompt += gethostname()
+                case "\\":
+                    fmtprompt += "\\";
+                case _:
+                    fmtprompt += f"\\{c}";
+            in_special_char = 0
+        elif c == "\\":
+            in_special_char = 1
+        else:
+            fmtprompt += c
+    if in_special_char:
+        fmtprompt += c
+
+    return fmtprompt
+
+
+class Shell:
+    BUILTINS = { "exit", "cd" }
+
+    def __init__(self):
+        self.prompt = "[\\u@ \\w]$ "
+        self.fmtprompt = prompt_fmt(self.prompt)
+
+        self.history = History()
+        self.history_path = os.path.expanduser("~") + "/.psh_history"
+        self.load_history()
+
+    @staticmethod
+    def exit(args: list[str]) -> None:
+        if args and isinstance(args[0], int):
+            sys.exit(int(args[0]))
+        else:
+            sys.exit(0)
+
+    @staticmethod
+    def cd(args: list[str]) -> None:
+        if len(args) > 1:
+            raise ValueError("too many arguments")
+
+        if not args or args[0] == "~":
+            d = os.path.expanduser("~")
+        else:
+            d = args[0]
+
+        os.chdir(d)
+
+    def load_history(self) -> None:
+        try:
+            with open(self.history_path) as f:
+                self.history.buffer = [l.strip() for l in f.readlines()]
+        except OSError as e:
+            print(e)
+
+    def exec_builtin(self, builtin_function: str, args: list[str] = []) -> None:
+        match builtin_function:
+            case "exit":
+                if self.history.buffer:
+                    mode = 'a' if os.path.exists(self.history_path) else 'w'
+                    with open(self.history_path, mode) as f:
+                        for l in self.history.buffer:
+                            f.write(f"{l}\n")
+                Shell.exit(args)
+            case "cd":
+                Shell.cd(args)
+            case _:
+                raise RuntimeError(f"Not implemented:  {builtin_function}")
+
+    def exec(self, cmd: str) -> None:
+        cmd_array = cmd.split()
+        executable = cmd_array[0]
+        args = cmd_array[1:]
+
+        if executable in Shell.BUILTINS:
+            try:
+                self.exec_builtin(executable, args)
+            except Exception as e:
+                print(f'{executable}: {e}')
+        else:
+            executable_path = get_abs_executable_path(executable)
+            if not executable_path:
+                print(f"Command not found: {executable}")
+            else:
+                _ = subprocess.run([executable] + args)
+
+        self.fmtprompt = prompt_fmt(self.prompt)
+
+    def run(self) -> None:
+        fd = sys.stdin.fileno()
+        old_tty_attrs = tty.setcbreak(fd, termios.TCSANOW)
+        try:
+            sys.stdout.write(self.fmtprompt)
+            sys.stdout.flush()
+            buf = ""
+            while True:
+                key = get_unix_key()
+                match key:
+                    case -65:  # up
+                        pbuf = self.history.prev()
+                        if not pbuf and not buf:
+                            continue
+                        bufclr(len(buf) + len(self.fmtprompt))
+                        buf = pbuf
+                        sys.stdout.write(self.fmtprompt)
+                        sys.stdout.write(buf)
+                    case -66:  # down
+                        nbuf = self.history.next()
+                        if not nbuf and not buf:
+                            continue
+                        bufclr(len(buf) + len(self.fmtprompt))
+                        buf = nbuf
+                        sys.stdout.write(self.fmtprompt)
+                        sys.stdout.write(buf)
+                    case 10:  # ret
+                        sys.stdout.write("\n")
+                        sbuf = buf.strip()
+                        if sbuf:
+                            self.history.push(sbuf)
+                            self.exec(sbuf)
+                            buf = ""
+                        sys.stdout.write(self.fmtprompt)
+                    case 67 | 68:  # left/right arrow keys
+                        pass
+                    case 127:  # del
+                        if buf:
+                            bufclr(len(buf) + len(self.fmtprompt))
+                            sys.stdout.write(self.fmtprompt)
+                            buf = buf[:-1]
+                            sys.stdout.write(buf)
+                    case 9:  # tab
+                        pass
+                    case _:
+                        c = chr(key)
+                        buf = buf + chr(key)
+                        sys.stdout.write(c)
+                sys.stdout.flush()
+        finally:
+            termios.tcsetattr(fd, termios.TCSANOW, old_tty_attrs)
+
+def main() -> int:
+    shell = Shell()
+    shell.run()
+
+if __name__ == "__main__":
+    sys.exit(main())
