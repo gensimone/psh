@@ -141,7 +141,7 @@ class Shell:
             with open(self.history_path) as f:
                 self.history.buffer = [l.strip() for l in f.readlines()]
         except OSError as e:
-            print(e)
+            print(e, file=sys.stderr)
 
     def exec_builtin(self, builtin_function: str, args: list[str] = []) -> None:
         match builtin_function:
