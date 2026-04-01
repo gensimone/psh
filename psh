@@ -73,11 +73,10 @@ def gethostname() -> str:
 
 def prompt_fmt(prompt: str) -> str:
     """
-    Takes an unformatted prompt and returns a formatted prompt.
-    w: current working directory (basename).
-    W: current working directory (fullpath).
-    u: user.
-    h: hostname.
+    w: cwd (basename).
+    W: cwd (fullpath).
+    u: $USER.
+    h: first line of /etc/hostname.
     """
     fmtprompt = ""
     in_special_char = 0
